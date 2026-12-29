@@ -1,0 +1,97 @@
+name: publish-artifacts-to-release
+
+# Repackage Actions artifacts into public Release assets so they can be downloaded
+# at full speed without GitHub token (public release asset URLs are unauthenticated).
+# Runs on ubuntu-latest in ~1-2 minutes using the job's own GITHUB_TOKEN.
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_run_id:
+        description: "Run ID containing boot-dualboot-8gb artifact"
+        required: true
+        type: string
+        default: "52466462098"
+      rootfs_run_id:
+        description: "Run ID containing unixnu-root-8g artifact"
+        required: true
+        type: string
+        default: "52471378819"
+      include_rootfs:
+        description: "Also package unixnu-root-8g from rootfs_run_id (set false if rootfs not finished yet)"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag name to create/update"
+        required: true
+        type: string
+        default: "dualboot-64g-build"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download artifacts via GitHub API
+        run: |
+          set -euo pipefail
+          mkdir -p dl/boot dl/rootfs release-files
+          echo "Downloading boot-dualboot-8gb from run ${{ inputs.boot_run_id }}..."
+          BOOT_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.boot_run_id }}/artifacts?name=boot-dualboot-8gb")
+          BOOT_ID=$(echo "$BOOT_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['artifacts'][0]['id'])")
+          curl -fsSL -L -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${BOOT_ID}/zip" -o dl/boot.zip
+          unzip -o dl/boot.zip -d release-files/boot
+          ls -lh release-files/boot
+
+          if [ "${{ inputs.include_rootfs }}" = "true" ]; then
+            echo "Downloading unixnu-root-8g from run ${{ inputs.rootfs_run_id }}..."
+            ROOT_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.rootfs_run_id }}/artifacts?name=unixnu-root-8g")
+            ROOT_ID=$(echo "$ROOT_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['artifacts'][0]['id'])")
+            curl -fsSL -L -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${ROOT_ID}/zip" -o dl/rootfs.zip
+            unzip -o dl/rootfs.zip -d release-files/rootfs
+            ls -lh release-files/rootfs
+          fi
+
+      - name: Verify SHA256 sums inside bundles
+        run: |
+          set -euo pipefail
+          (cd release-files/boot && if [ -f SHA256SUMS ]; then sha256sum -c SHA256SUMS; fi)
+          (cd release-files/rootfs && if [ -f SHA256SUMS.txt ]; then sha256sum -c SHA256SUMS.txt; fi) || true
+          find release-files -type f | sort
+
+      - name: Create/update public release and upload assets
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG exists, uploading (clobber)..."
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --target main \
+              --title "Dualboot 64GiB build assets (LBA 13892352..30669567)" \
+              --notes "64 GiB unixnu partition (LBA 13892352-30669567, sector 4096), 8GB RAM variant. Assets republished for direct download."
+          fi
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+            release-files/boot/boot-dualboot-8gb.img \
+            release-files/boot/boot-dualboot-8gb.json \
+            release-files/boot/unixnu-patch.json \
+            release-files/boot/SHA256SUMS
+          if [ -f release-files/rootfs/unixnu-root.img.zst ]; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+              release-files/rootfs/unixnu-root.img.zst \
+              release-files/rootfs/SHA256SUMS.txt \
+              release-files/rootfs/BUILD-INFO.txt
+          fi
+          gh release view "$TAG" --repo "${{ github.repository }}"
