@@ -1,0 +1,495 @@
+name: build-8g-dualboot-full
+
+# Custom all-in-one cloud builder for Xiaomi Pad 6S Pro (sheng) 8 GB + HyperOS dualboot.
+# Place at .github/workflows/build-8g-dualboot-full.yml inside ANY public repo
+# (no fork needed: DualBooter tools are checked out from upstream automatically).
+#
+# LBA inputs come directly from the non-destructive `partition.py plan` bundle
+# (plan.json: layout.unixnu_start, layout.unixnu_end, identity.sector).
+# Builds in parallel on macOS runners:
+#   1) helper job  -> f2fs-shrink (AArch64 static) + partition.py/gpt.py/twrp.sh bundle
+#   2) boot job    -> boot-dualboot-8gb.img (+ installation Data seed)
+#   3) rootfs job  -> unixnu-root.img.zst (full-partition Android sparse image, zstd-compressed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_first_lba:
+        description: "plan.json -> layout.unixnu_start (integer LBA)"
+        required: true
+        type: string
+        default: "13892352"
+      unixnu_last_lba:
+        description: "plan.json -> layout.unixnu_end (integer LBA)"
+        required: true
+        type: string
+        default: "30669567"
+      lba_bytes:
+        description: "Logical sector size (plan.json -> identity.sector, usually 4096)"
+        type: choice
+        options: ["4096", "512"]
+        default: "4096"
+      partition_gib:
+        description: "macOS unixnu GPT partition size in GiB (integer >= 64, matches plan --size-gib)"
+        required: true
+        type: string
+        default: "64"
+      data_size_gib:
+        description: "Optional Data seed size in GiB (empty = partition_gib - 20)"
+        type: string
+        default: ""
+      unixnu_ref:
+        description: "Optional UniXNU core ref override (empty: branch match or main, like upstream package.yml)"
+        type: string
+        default: ""
+      init_data:
+        description: "Create Data installation seed on first build (keep true for first install)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-8g-${{ inputs.unixnu_first_lba }}-${{ inputs.unixnu_last_lba }}-${{ inputs.partition_gib }}
+  cancel-in-progress: false
+
+jobs:
+  helper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out official UniXNU dual_sys scripts
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          sparse-checkout: scripts/dual_sys
+
+      - name: Build static AArch64 f2fs-shrink and stage dual-sys-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('scripts/dual_sys/f2fs-shrink.c')
+          text = source.read_text()
+          old = '    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||'
+          new = (
+              '    /* Skip version[256] at superblock offset 1668 */\n'
+              '    if (memcmp(s, t, 1668) || memcmp(s + 1668 + 256, t + 1668 + 256, 3072 - 1668 - 256) ||\n'
+              '        le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||'
+          )
+          if old not in text:
+              raise SystemExit('f2fs-shrink.c superblock comparison changed; update workflow patch')
+          source.write_text(text.replace(old, new, 1))
+          PY
+          mkdir -p bundle
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
+            scripts/dual_sys/f2fs-shrink.c -o bundle/f2fs-shrink
+          file bundle/f2fs-shrink | grep -Eq 'ARM aarch64.*statically linked'
+          cp scripts/dual_sys/partition.py scripts/dual_sys/gpt.py scripts/dual_sys/twrp.sh bundle/
+          python3 -m py_compile bundle/partition.py bundle/gpt.py
+          (cd bundle && sha256sum * > SHA256SUMS)
+
+      - name: Upload dual-sys-tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: dual-sys-tools
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 30
+
+  boot:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: resolve refs and build paths
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            if [ -n "$override" ]; then echo "$override"; return; fi
+            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
+              echo "$BRANCH_NAME"
+            else
+              echo "main"
+            fi
+          }
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "nativemetal_ref=main"
+            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out DualBooter tools (upstream)
+        uses: actions/checkout@v4
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: main
+          path: dualbooter
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: patch device for exact plan.json LBA geometry and 8GB SKU
+        id: patch
+        env:
+          U_FIRST: ${{ inputs.unixnu_first_lba }}
+          U_LAST: ${{ inputs.unixnu_last_lba }}
+          U_SECTOR: ${{ inputs.lba_bytes }}
+          PART_GIB: ${{ inputs.partition_gib }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, os, tomllib
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("patch_dual", "dualbooter/tools/patch_unixnu_sheng.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+
+          first = int(os.environ["U_FIRST"])
+          last = int(os.environ["U_LAST"])
+          sector = int(os.environ["U_SECTOR"])
+          part_gib = int(os.environ["PART_GIB"])
+          data_gib_raw = os.environ.get("DATA_GIB", "").strip()
+          data_gib = int(data_gib_raw) if data_gib_raw else part_gib - m.ROOT_RESERVE_GIB
+
+          assert sector in (512, 4096), f"bad sector size {sector}"
+          assert last > first and first > 0, f"bad LBA range {first}..{last}"
+          actual_bytes = (last - first + 1) * sector
+          assert actual_bytes == (part_gib << 30), (
+              f"LBA range gives {actual_bytes} bytes, but partition_gib={part_gib} expects {part_gib << 30}"
+          )
+          assert part_gib >= m.MIN_PARTITION_GIB, f"partition_gib {part_gib} < {m.MIN_PARTITION_GIB}"
+          assert m.MIN_DATA_GIB <= data_gib <= 1024, f"bad data_gib {data_gib}"
+          assert part_gib - data_gib >= m.ROOT_RESERVE_GIB, "not enough room reserved for root image"
+
+          device = Path("device")
+          board_path = device / "board.toml"
+          board_path.write_text(m.patch_board_text(board_path.read_text(), first, last, data_gib))
+          rl_path = device / "drivers/ShengUfs/RootLayout.h"
+          rl_path.write_text(m.patch_root_layout_text(rl_path.read_text()))
+
+          parsed = tomllib.loads(board_path.read_text())
+          assert int(parsed["userdata"]["first_lba"]) == first
+          assert int(parsed["userdata"]["last_lba"]) == last
+          macos = parsed["os_overrides"]["macos-27.3-26C5035r"]["payload"]["runtime"]
+          assert int(macos["data_gib"]) == data_gib, "macOS data_gib mismatch"
+          assert 'wanted[] = "unixnu"' in rl_path.read_text()
+
+          report = {
+              "partition_gib": part_gib,
+              "data_gib": data_gib,
+              "lba_bytes": sector,
+              "unixnu_first_lba": first,
+              "unixnu_last_lba": last,
+              "unixnu_bytes": actual_bytes,
+          }
+          Path(os.environ["RUNNER_TEMP"] + "/unixnu-patch.json").write_text(json.dumps(report, indent=2))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"partition_gib={part_gib}\ndata_gib={data_gib}\n")
+          print("Geometry patched OK:", report)
+          PY
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            RUST_CHANNEL=$(python3 -c "import tomllib; print(tomllib.load(open('NativeMetal/rust-toolchain.toml','rb')).get('toolchain',{}).get('channel','stable'))")
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+
+      - name: platform seed
+        id: seed-key
+        env:
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ${{ steps.patch.outputs.data_gib }}
+        run: |
+          SEED="${SECRET_SEED:-00000001}"
+          python3 - "$SEED" <<'PY'
+          import hashlib, sys
+          seed = sys.argv[1].lower()
+          assert len(seed) == 8 and all(c in '0123456789abcdef' for c in seed)
+          with open(__import__('os').environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('seed=' + seed + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-16k-${{ steps.patch.outputs.partition_gib }}gi-${{ steps.patch.outputs.data_gib }}d
+
+      - name: package boot images (8gb target)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ steps.patch.outputs.data_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: ${{ inputs.init_data }}
+        run: |
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-password}"
+          args=(--os macos --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng)
+          if [ "$INIT_DATA" = "true" ]; then args+=(--init-data); fi
+          scripts/package.sh "${args[@]}"
+
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-16k-${{ steps.patch.outputs.partition_gib }}gi-${{ steps.patch.outputs.data_gib }}d
+
+      - name: build dual-boot selector image
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          STOCK_BOOT="device/.cache/firmware/sheng/porting-inputs/boot.img"
+          if [ ! -f "$STOCK_BOOT" ]; then
+            STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
+          fi
+          [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found" >&2; exit 1; }
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          make -C dualbooter selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
+          python3 dualbooter/tools/build_dualboot_images.py \
+            --boot-dir "$WORK_DIR/boot" \
+            --stock-boot "$STOCK_BOOT" \
+            --selector dualbooter/firmware/selector/build/selector.bin \
+            --output-dir dualboot-images \
+            --patch-report "$RUNNER_TEMP/unixnu-patch.json"
+          test -f dualboot-images/boot-dualboot-8gb.img
+
+      - name: upload boot-dualboot-8gb image
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-dualboot-8gb
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dualboot-images/boot-dualboot-8gb.img
+            dualboot-images/boot-dualboot-8gb.json
+            dualboot-images/unixnu-patch.json
+            dualboot-images/SHA256SUMS
+
+      - name: installation seed backup
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-8g
+          retention-days: 7
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+  rootfs:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: resolve refs
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          UNIXNU_REF="$INPUT_UNIXNU_REF"
+          if [ -z "$UNIXNU_REF" ]; then
+            if git ls-remote --exit-code --heads "https://github.com/UniXNU/UniXNU.git" "$BRANCH_NAME" >/dev/null 2>&1; then
+              UNIXNU_REF="$BRANCH_NAME"
+            else
+              UNIXNU_REF="main"
+            fi
+          fi
+          echo "unixnu_ref=$UNIXNU_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out DualBooter tools (upstream)
+        uses: actions/checkout@v4
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: main
+          path: dualbooter
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: free runner disk by removing unused Xcode versions
+        run: |
+          KEEP="/Applications/Xcode_26.6.app"
+          if [ ! -d "$KEEP" ]; then KEEP=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1); fi
+          echo "Keeping $KEEP"
+          echo "KEPT_XCODE_APP=$KEEP" >> "$GITHUB_ENV"
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            if [ "$app" != "$KEEP" ]; then sudo rm -rf "$app" || true; fi
+          done
+          df -h /
+
+      - name: tools (ipsw + zstd only)
+        run: |
+          brew install blacktop/tap/ipsw zstd
+          echo "DEVELOPER_DIR=${KEPT_XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: patch device board for exact LBA and data_gib
+        env:
+          U_FIRST: ${{ inputs.unixnu_first_lba }}
+          U_LAST: ${{ inputs.unixnu_last_lba }}
+          U_SECTOR: ${{ inputs.lba_bytes }}
+          PART_GIB: ${{ inputs.partition_gib }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util, os, tomllib
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("patch_dual", "dualbooter/tools/patch_unixnu_sheng.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+          first, last, sector, part_gib = (int(os.environ[k]) for k in ("U_FIRST", "U_LAST", "U_SECTOR", "PART_GIB"))
+          raw = os.environ.get("DATA_GIB", "").strip()
+          data_gib = int(raw) if raw else part_gib - m.ROOT_RESERVE_GIB
+          assert (last - first + 1) * sector == (part_gib << 30)
+          device = Path("device")
+          bp = device / "board.toml"
+          bp.write_text(m.patch_board_text(bp.read_text(), first, last, data_gib))
+          rl = device / "drivers/ShengUfs/RootLayout.h"
+          # RootLayout.h is in ShengUfs submodule; not needed for root image but patch if present.
+          if rl.is_file():
+              rl.write_text(m.patch_root_layout_text(rl.read_text()))
+          parsed = tomllib.loads(bp.read_text())
+          assert int(parsed["userdata"]["first_lba"]) == first and int(parsed["userdata"]["last_lba"]) == last
+          PY
+
+      - name: build unixnu-root.img and compress to zst
+        env:
+          PART_GIB: ${{ inputs.partition_gib }}
+          U_FIRST: ${{ inputs.unixnu_first_lba }}
+          U_LAST: ${{ inputs.unixnu_last_lba }}
+          U_SECTOR: ${{ inputs.lba_bytes }}
+        run: |
+          mkdir -p rootfs-out
+          python3 dualbooter/tools/make_unixnu_root.py \
+            --unixnu UniXNU \
+            --device device \
+            --partition-gib "$PART_GIB" \
+            --output "$PWD/rootfs-out/unixnu-root.img"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path('rootfs-out/unixnu-root.img')
+          want = int(os.environ['PART_GIB']) << 30
+          assert p.stat().st_size == want, f'sparse logical size {p.stat().st_size} != {want}'
+          print('sparse logical size OK:', p.stat().st_size)
+          PY
+          find UniXNU -name '*.dmg' -delete 2>/dev/null || true
+          df -h /
+          zstd -T0 -3 --sparse -f rootfs-out/unixnu-root.img -o rootfs-out/unixnu-root.img.zst
+          rm -f rootfs-out/unixnu-root.img
+          ls -lh rootfs-out/unixnu-root.img.zst
+          {
+            echo "partition_gib=$PART_GIB"
+            echo "unixnu_first_lba=$U_FIRST"
+            echo "unixnu_last_lba=$U_LAST"
+            echo "lba_bytes=$U_SECTOR"
+            python3 -c "import os; print('unixnu_root_logical_bytes=' + str((int(os.environ['PART_GIB'])) << 30))"
+          } > rootfs-out/BUILD-INFO.txt
+          (cd rootfs-out && { command -v sha256sum >/dev/null && sha256sum unixnu-root.img.zst || shasum -a 256 unixnu-root.img.zst; } > SHA256SUMS.txt)
+
+      - name: upload compressed unixnu root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-8g
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            rootfs-out/unixnu-root.img.zst
+            rootfs-out/SHA256SUMS.txt
+            rootfs-out/BUILD-INFO.txt
