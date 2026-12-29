@@ -1,0 +1,187 @@
+name: rootfs-only-8g-fixed
+
+# Standalone retry for the rootfs job only (does NOT touch any running boot job).
+# Fix vs original: verify Android sparse header logical size (magic/blk_sz/total_blks),
+# not container file size on disk (which is smaller because zero blocks become FILL chunks).
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_first_lba:
+        description: "plan.json -> layout.unixnu_start (integer LBA)"
+        required: true
+        type: string
+        default: "13892352"
+      unixnu_last_lba:
+        description: "plan.json -> layout.unixnu_end (integer LBA)"
+        required: true
+        type: string
+        default: "30669567"
+      lba_bytes:
+        description: "Logical sector size (plan.json -> identity.sector, usually 4096)"
+        type: choice
+        options: ["4096", "512"]
+        default: "4096"
+      partition_gib:
+        description: "macOS unixnu GPT partition size in GiB (integer >= 64, matches plan --size-gib)"
+        required: true
+        type: string
+        default: "64"
+      data_size_gib:
+        description: "Optional Data seed size in GiB (empty = partition_gib - 20)"
+        type: string
+        default: ""
+      unixnu_ref:
+        description: "Optional UniXNU core ref override (empty: branch match or main, like upstream package.yml)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rootfs-only-${{ inputs.unixnu_first_lba }}-${{ inputs.unixnu_last_lba }}-${{ inputs.partition_gib }}
+  cancel-in-progress: false
+
+jobs:
+  rootfs:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: resolve refs
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          UNIXNU_REF="$INPUT_UNIXNU_REF"
+          if [ -z "$UNIXNU_REF" ]; then
+            if git ls-remote --exit-code --heads "https://github.com/UniXNU/UniXNU.git" "$BRANCH_NAME" >/dev/null 2>&1; then
+              UNIXNU_REF="$BRANCH_NAME"
+            else
+              UNIXNU_REF="main"
+            fi
+          fi
+          echo "unixnu_ref=$UNIXNU_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out DualBooter tools (upstream)
+        uses: actions/checkout@v4
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: main
+          path: dualbooter
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: free runner disk by removing unused Xcode versions
+        run: |
+          KEEP="/Applications/Xcode_26.6.app"
+          if [ ! -d "$KEEP" ]; then KEEP=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1); fi
+          echo "Keeping $KEEP"
+          echo "KEPT_XCODE_APP=$KEEP" >> "$GITHUB_ENV"
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            if [ "$app" != "$KEEP" ]; then sudo rm -rf "$app" || true; fi
+          done
+          df -h /
+
+      - name: tools (ipsw + zstd only)
+        run: |
+          brew install blacktop/tap/ipsw zstd
+          echo "DEVELOPER_DIR=${KEPT_XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: patch device board for exact LBA and data_gib
+        env:
+          U_FIRST: ${{ inputs.unixnu_first_lba }}
+          U_LAST: ${{ inputs.unixnu_last_lba }}
+          U_SECTOR: ${{ inputs.lba_bytes }}
+          PART_GIB: ${{ inputs.partition_gib }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util, os, tomllib
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("patch_dual", "dualbooter/tools/patch_unixnu_sheng.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+          first, last, sector, part_gib = (int(os.environ[k]) for k in ("U_FIRST", "U_LAST", "U_SECTOR", "PART_GIB"))
+          raw = os.environ.get("DATA_GIB", "").strip()
+          data_gib = int(raw) if raw else part_gib - m.ROOT_RESERVE_GIB
+          assert (last - first + 1) * sector == (part_gib << 30)
+          device = Path("device")
+          bp = device / "board.toml"
+          bp.write_text(m.patch_board_text(bp.read_text(), first, last, data_gib))
+          rl = device / "drivers/ShengUfs/RootLayout.h"
+          # RootLayout.h is in ShengUfs submodule; not needed for root image but patch if present.
+          if rl.is_file():
+              rl.write_text(m.patch_root_layout_text(rl.read_text()))
+          parsed = tomllib.loads(bp.read_text())
+          assert int(parsed["userdata"]["first_lba"]) == first and int(parsed["userdata"]["last_lba"]) == last
+          PY
+
+      - name: build unixnu-root.img and compress to zst
+        env:
+          PART_GIB: ${{ inputs.partition_gib }}
+          U_FIRST: ${{ inputs.unixnu_first_lba }}
+          U_LAST: ${{ inputs.unixnu_last_lba }}
+          U_SECTOR: ${{ inputs.lba_bytes }}
+        run: |
+          mkdir -p rootfs-out
+          python3 dualbooter/tools/make_unixnu_root.py \
+            --unixnu UniXNU \
+            --device device \
+            --partition-gib "$PART_GIB" \
+            --output "$PWD/rootfs-out/unixnu-root.img"
+          python3 - <<'PY'
+          import os, struct
+          from pathlib import Path
+          p = Path('rootfs-out/unixnu-root.img')
+          with p.open('rb') as f:
+              hdr = f.read(28)
+          magic, major, minor, fhsz, chsz, blksz, total_blks, nchunks, cksum = struct.unpack('<IHHHHIIII', hdr)
+          want = int(os.environ['PART_GIB']) << 30
+          logical = total_blks * blksz
+          assert magic == 0xED26FF3A and fhsz == 28 and chsz == 12, f'not standard Android sparse v1: hdr={hdr.hex()}'
+          assert blksz == 4096 and logical == want, f'sparse logical size {logical} (blksz={blksz}, total_blks={total_blks}) != {want}'
+          print('sparse logical size OK:', logical, 'sparse container bytes:', p.stat().st_size)
+          PY
+          find UniXNU -name '*.dmg' -delete 2>/dev/null || true
+          df -h /
+          zstd -T0 -3 --sparse -f rootfs-out/unixnu-root.img -o rootfs-out/unixnu-root.img.zst
+          rm -f rootfs-out/unixnu-root.img
+          ls -lh rootfs-out/unixnu-root.img.zst
+          {
+            echo "partition_gib=$PART_GIB"
+            echo "unixnu_first_lba=$U_FIRST"
+            echo "unixnu_last_lba=$U_LAST"
+            echo "lba_bytes=$U_SECTOR"
+            echo "image_format=android_sparse_zstd"
+            python3 -c "import os; print('unixnu_root_logical_bytes=' + str((int(os.environ['PART_GIB'])) << 30))"
+          } > rootfs-out/BUILD-INFO.txt
+          (cd rootfs-out && { command -v sha256sum >/dev/null && sha256sum unixnu-root.img.zst || shasum -a 256 unixnu-root.img.zst; } > SHA256SUMS.txt)
+
+      - name: upload compressed unixnu root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-8g
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            rootfs-out/unixnu-root.img.zst
+            rootfs-out/SHA256SUMS.txt
+            rootfs-out/BUILD-INFO.txt
