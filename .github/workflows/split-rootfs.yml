@@ -1,0 +1,63 @@
+name: split-rootfs-to-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      rootfs_run_id:
+        description: "Run ID containing unixnu-root-8g artifact"
+        required: true
+        type: string
+        default: "52471378819"
+      release_tag:
+        description: "Existing release tag to upload split parts to"
+        required: true
+        type: string
+        default: "dualboot-64g-build"
+      part_size:
+        description: "Split size per part (must stay well under 2 GiB)"
+        type: string
+        default: "1800M"
+
+permissions:
+  contents: write
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download unixnu-root-8g artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dl out
+          ROOT_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.rootfs_run_id }}/artifacts?name=unixnu-root-8g")
+          ROOT_ID=$(echo "$ROOT_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['artifacts'][0]['id'])")
+          echo "artifact id: $ROOT_ID"
+          curl -fsSL -L --retry 5 -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${ROOT_ID}/zip" -o dl/rootfs.zip
+          ls -lh dl/rootfs.zip
+          unzip -o dl/rootfs.zip -d out
+          ls -lh out
+
+      - name: Split into <2 GiB parts and compute checksums
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS.txt
+          split -b "${{ inputs.part_size }}" -d -a 2 unixnu-root.img.zst part-
+          sha256sum part-* > PARTS-SHA256SUMS.txt
+          ls -lh part-* PARTS-SHA256SUMS.txt
+          cat PARTS-SHA256SUMS.txt
+
+      - name: Upload parts to existing release
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cd out
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+            part-* PARTS-SHA256SUMS.txt SHA256SUMS.txt BUILD-INFO.txt
+          gh release view "$TAG" --repo "${{ github.repository }}"
